@@ -1,0 +1,529 @@
+// Pharmacy Management System – database schema (SRS v1.1, section 6)
+//
+// Conventions used everywhere in this schema:
+// * Money is stored as whole paisa in Int columns (Rs 12.50 = 1250). Integers never
+//   have floating-point rounding errors, which matters when bills are added up.
+//   The only exception is the cost of ONE smallest unit (e.g. one tablet), which can
+//   be a fraction of a paisa, so it is a Decimal.
+// * Stock is always stored in the medicine's SMALLEST unit (tablet, capsule, bottle)
+//   (FR-LSE-01). Boxes and strips are only "views" of that number.
+// * Financial and stock records are never hard-deleted. Mistakes are fixed with a
+//   return, an adjustment or a reversing entry, so history stays complete (section 6).
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ───────────────────────────── Users, counters, settings ─────────────────────────────
+
+enum Role {
+  ADMIN
+  PHARMACIST
+  CASHIER
+}
+
+model User {
+  id           Int       @id @default(autoincrement())
+  username     String    @unique
+  fullName     String
+  passwordHash String
+  role         Role
+  active       Boolean   @default(true)
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+  sessions     Session[]
+  sales        Sale[]
+  auditLogs    AuditLog[]
+}
+
+/// One row per signed-in browser. The cookie holds a random token; we only store its hash.
+model Session {
+  id         Int       @id @default(autoincrement())
+  tokenHash  String    @unique
+  userId     Int
+  user       User      @relation(fields: [userId], references: [id])
+  counterId  Int?
+  createdAt  DateTime  @default(now())
+  lastSeenAt DateTime  @default(now())
+  endedAt    DateTime?
+  endReason  String?
+
+  @@index([userId])
+}
+
+model Counter {
+  id              Int      @id @default(autoincrement())
+  name            String   @unique
+  receiptWidthMm  Int      @default(80)
+  openCashDrawer  Boolean  @default(false)
+  active          Boolean  @default(true)
+  createdAt       DateTime @default(now())
+  sales           Sale[]
+  heldBills       HeldBill[]
+}
+
+enum LooseRounding {
+  NONE          // keep paisa: Rs 3.33
+  NEAREST_RUPEE // Rs 3.33 -> Rs 3, Rs 3.50 -> Rs 4
+  UP_RUPEE      // always round up: Rs 3.01 -> Rs 4
+  NEAREST_HALF  // nearest 50 paisa
+}
+
+enum CreditLimitPolicy {
+  WARN  // warn the user but allow the sale (SRS 9.1 point 5, assumed)
+  BLOCK // do not allow a credit sale beyond the limit
+}
+
+/// Single-row table (id = 1) with the pharmacy's settings (FR-SYS-04).
+model Settings {
+  id                    Int               @id @default(1)
+  pharmacyName          String            @default("My Pharmacy")
+  address               String            @default("")
+  phone                 String            @default("")
+  licenceNo             String            @default("")
+  receiptFooter         String            @default("Thank you! Medicines once sold are returnable with receipt within 7 days.")
+  nearExpiryDays        Int               @default(90)
+  idleLockMinutes       Int               @default(15)
+  maxItemDiscountPct    Int               @default(10)
+  maxBillDiscountPct    Int               @default(10)
+  looseRounding         LooseRounding     @default(NEAREST_RUPEE)
+  creditLimitPolicy     CreditLimitPolicy @default(WARN)
+  allowWalkInCredit     Boolean           @default(false)
+  lastBackupAt          DateTime?
+  lastCloudBackupAt     DateTime?
+  updatedAt             DateTime          @updatedAt
+}
+
+/// Gap-free document numbers (bill numbers, return numbers, receipt numbers).
+/// A row is locked and incremented inside the same transaction that creates the document,
+/// so two counters can never get the same number (FR-CTR-04).
+model DocumentSequence {
+  name      String @id
+  nextValue Int    @default(1)
+}
+
+// ───────────────────────────── Catalog and stock ─────────────────────────────
+
+model Medicine {
+  id             Int            @id @default(autoincrement())
+  brandName      String
+  genericName    String         @default("")
+  strength       String         @default("")
+  form           String         @default("")  // Tablet, Capsule, Syrup, Injection...
+  manufacturer   String         @default("")
+  category       String         @default("")
+  barcode        String?        @unique
+  baseUnitName   String         @default("Tablet") // the smallest unit stock is counted in
+  allowLooseSale Boolean        @default(true)     // FR-LSE-05
+  reorderLevel   Int            @default(0)        // in smallest units
+  active         Boolean        @default(true)
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+  units          MedicineUnit[]
+  batches        Batch[]
+  saleLines      SaleLine[]
+  purchaseLines  PurchaseLine[]
+
+  @@index([brandName])
+  @@index([genericName])
+  // Trigram indexes make "search as you type" fast even with 20,000 medicines (NFR-01).
+  @@index([brandName(ops: raw("gin_trgm_ops"))], type: Gin, map: "Medicine_brandName_trgm")
+  @@index([genericName(ops: raw("gin_trgm_ops"))], type: Gin, map: "Medicine_genericName_trgm")
+}
+
+/// Pack levels of a medicine, e.g. Tablet (factor 1), Strip (factor 10), Box (factor 100).
+/// factor = how many smallest units are in one of this unit (FR-INV-03).
+model MedicineUnit {
+  id                 Int      @id @default(autoincrement())
+  medicineId         Int
+  medicine           Medicine @relation(fields: [medicineId], references: [id], onDelete: Cascade)
+  name               String
+  factor             Int
+  /// Sale price of ONE of this unit in paisa. For the smallest unit this may be null,
+  /// which means "work it out from the pack price" (FR-LSE-04).
+  salePricePaisa     Int?
+  /// Usual purchase cost of one of this unit, used to pre-fill purchase entries.
+  purchasePricePaisa Int?
+  barcode            String?  @unique
+
+  @@unique([medicineId, factor])
+  @@unique([medicineId, name])
+}
+
+model Batch {
+  id            Int             @id @default(autoincrement())
+  medicineId    Int
+  medicine      Medicine        @relation(fields: [medicineId], references: [id])
+  batchNo       String
+  expiryDate    DateTime        @db.Date
+  /// Current stock in smallest units. A CHECK constraint in the migration keeps it >= 0.
+  quantity      Int             @default(0)
+  /// Cost of one smallest unit in paisa (can be fractional, e.g. 2516.6667).
+  unitCostPaisa Decimal         @db.Decimal(14, 4)
+  createdAt     DateTime        @default(now())
+  movements     StockMovement[]
+  allocations   SaleLineBatch[]
+
+  @@unique([medicineId, batchNo, expiryDate])
+  @@index([medicineId, expiryDate])
+  @@index([expiryDate])
+}
+
+enum StockMovementType {
+  OPENING
+  PURCHASE
+  SALE
+  SALE_RETURN
+  PURCHASE_RETURN
+  ADJUSTMENT
+}
+
+/// Every change to a batch's quantity, so stock can always be explained.
+model StockMovement {
+  id             Int               @id @default(autoincrement())
+  batchId        Int
+  batch          Batch             @relation(fields: [batchId], references: [id])
+  type           StockMovementType
+  quantityChange Int
+  refId          Int?
+  note           String            @default("")
+  userId         Int
+  createdAt      DateTime          @default(now())
+
+  @@index([batchId, createdAt])
+  @@index([type, createdAt])
+}
+
+enum AdjustmentReason {
+  DAMAGED
+  EXPIRED
+  LOST
+  COUNT_CORRECTION
+  OTHER
+}
+
+model StockAdjustment {
+  id             Int              @id @default(autoincrement())
+  batchId        Int
+  quantityChange Int
+  reason         AdjustmentReason
+  note           String           @default("")
+  userId         Int
+  createdAt      DateTime         @default(now())
+}
+
+// ───────────────────────────── Suppliers and purchases ─────────────────────────────
+
+model Supplier {
+  id             Int                   @id @default(autoincrement())
+  name           String                @unique
+  contactPerson  String                @default("")
+  phone          String                @default("")
+  address        String                @default("")
+  active         Boolean               @default(true)
+  createdAt      DateTime              @default(now())
+  purchases      Purchase[]
+  ledger         SupplierLedgerEntry[]
+}
+
+model Purchase {
+  id          Int            @id @default(autoincrement())
+  supplierId  Int
+  supplier    Supplier       @relation(fields: [supplierId], references: [id])
+  invoiceNo   String
+  invoiceDate DateTime       @db.Date
+  totalPaisa  Int
+  note        String         @default("")
+  userId      Int
+  createdAt   DateTime       @default(now())
+  lines       PurchaseLine[]
+  returns     PurchaseReturn[]
+
+  @@unique([supplierId, invoiceNo])
+  @@index([invoiceDate])
+}
+
+model PurchaseLine {
+  id               Int      @id @default(autoincrement())
+  purchaseId       Int
+  purchase         Purchase @relation(fields: [purchaseId], references: [id])
+  medicineId       Int
+  medicine         Medicine @relation(fields: [medicineId], references: [id])
+  batchId          Int
+  unitName         String
+  unitFactor       Int
+  quantity         Int      // paid packs
+  bonusQuantity    Int      @default(0) // free packs from the supplier
+  unitCostPaisa    Int      // cost of one pack
+  lineTotalPaisa   Int
+}
+
+model PurchaseReturn {
+  id         Int                  @id @default(autoincrement())
+  returnNo   String               @unique
+  supplierId Int
+  purchaseId Int?
+  purchase   Purchase?            @relation(fields: [purchaseId], references: [id])
+  totalPaisa Int
+  note       String               @default("")
+  userId     Int
+  createdAt  DateTime             @default(now())
+  lines      PurchaseReturnLine[]
+}
+
+model PurchaseReturnLine {
+  id               Int            @id @default(autoincrement())
+  purchaseReturnId Int
+  purchaseReturn   PurchaseReturn @relation(fields: [purchaseReturnId], references: [id])
+  batchId          Int
+  quantityBase     Int
+  amountPaisa      Int
+}
+
+enum SupplierEntryType {
+  OPENING_BALANCE
+  PURCHASE
+  PURCHASE_RETURN
+  PAYMENT
+  REVERSAL
+}
+
+/// Supplier account. amountPaisa > 0 means we owe the supplier more.
+model SupplierLedgerEntry {
+  id          Int                  @id @default(autoincrement())
+  supplierId  Int
+  supplier    Supplier             @relation(fields: [supplierId], references: [id])
+  type        SupplierEntryType
+  amountPaisa Int
+  refId       Int?
+  reversesId  Int?                 @unique
+  reverses    SupplierLedgerEntry? @relation("SupplierReversal", fields: [reversesId], references: [id])
+  reversedBy  SupplierLedgerEntry? @relation("SupplierReversal")
+  note        String               @default("")
+  userId      Int
+  createdAt   DateTime             @default(now())
+
+  @@index([supplierId, createdAt])
+}
+
+// ───────────────────────────── Customers and udhaar ─────────────────────────────
+
+model Customer {
+  id               Int                   @id @default(autoincrement())
+  name             String
+  phone            String                @default("")
+  address          String                @default("")
+  creditLimitPaisa Int?                  // null = no limit
+  active           Boolean               @default(true)
+  createdAt        DateTime              @default(now())
+  ledger           CustomerLedgerEntry[]
+  sales            Sale[]
+
+  @@index([name])
+  @@index([phone])
+}
+
+enum CustomerEntryType {
+  OPENING_BALANCE
+  CREDIT_SALE
+  SALE_RETURN
+  PAYMENT
+  REVERSAL
+}
+
+/// Customer udhaar account as a ledger (FR-CUS-07). amountPaisa > 0 means the customer owes more.
+/// The balance is never stored or edited directly: it is the sum of the entries.
+model CustomerLedgerEntry {
+  id          Int                  @id @default(autoincrement())
+  customerId  Int
+  customer    Customer             @relation(fields: [customerId], references: [id])
+  type        CustomerEntryType
+  amountPaisa Int
+  refId       Int?
+  reversesId  Int?                 @unique
+  reverses    CustomerLedgerEntry? @relation("CustomerReversal", fields: [reversesId], references: [id])
+  reversedBy  CustomerLedgerEntry? @relation("CustomerReversal")
+  note        String               @default("")
+  counterId   Int?
+  userId      Int
+  createdAt   DateTime             @default(now())
+
+  @@index([customerId, createdAt])
+}
+
+enum PartyType {
+  CUSTOMER
+  SUPPLIER
+}
+
+enum PaymentMethod {
+  CASH
+  CARD
+  BANK
+}
+
+model Payment {
+  id          Int           @id @default(autoincrement())
+  receiptNo   String        @unique
+  partyType   PartyType
+  customerId  Int?
+  supplierId  Int?
+  amountPaisa Int
+  method      PaymentMethod
+  note        String        @default("")
+  counterId   Int?
+  userId      Int
+  createdAt   DateTime      @default(now())
+
+  @@index([customerId])
+  @@index([supplierId])
+}
+
+// ───────────────────────────── Sales (POS) ─────────────────────────────
+
+model Sale {
+  id                Int        @id @default(autoincrement())
+  billNo            String     @unique
+  /// Random id made by the counter's browser for this bill. If the network drops and the
+  /// counter retries, the same id comes back and we return the bill already saved instead
+  /// of saving it twice.
+  clientRequestId   String     @unique
+  counterId         Int
+  counter           Counter    @relation(fields: [counterId], references: [id])
+  userId            Int
+  user              User       @relation(fields: [userId], references: [id])
+  customerId        Int?
+  customer          Customer?  @relation(fields: [customerId], references: [id])
+  subtotalPaisa     Int        // before any discount
+  itemDiscountPaisa Int
+  billDiscountPaisa Int
+  totalPaisa        Int        // what the customer has to pay
+  cashPaisa         Int        @default(0)
+  cardPaisa         Int        @default(0)
+  creditPaisa       Int        @default(0) // added to udhaar
+  tenderedPaisa     Int        @default(0) // cash handed over
+  changePaisa       Int        @default(0)
+  customerBalanceAfterPaisa Int?
+  createdAt         DateTime   @default(now())
+  lines             SaleLine[]
+  returns           SalesReturn[]
+
+  @@index([createdAt])
+  @@index([counterId, createdAt])
+  @@index([userId, createdAt])
+  @@index([customerId])
+}
+
+model SaleLine {
+  id             Int             @id @default(autoincrement())
+  saleId         Int
+  sale           Sale            @relation(fields: [saleId], references: [id])
+  medicineId     Int
+  medicine       Medicine        @relation(fields: [medicineId], references: [id])
+  unitName       String          // Box, Strip, Tablet (printed on the receipt, FR-LSE-06)
+  unitFactor     Int
+  quantity       Int             // in unitName
+  quantityBase   Int             // quantity * unitFactor
+  unitPricePaisa Int
+  discountPaisa  Int             // item discount
+  totalPaisa     Int             // after item discount
+  /// totalPaisa minus this line's share of the bill discount. Used for returns and profit,
+  /// so a return refunds exactly what the customer really paid for those units.
+  netPaisa       Int
+  allocations    SaleLineBatch[]
+
+  @@index([medicineId])
+}
+
+/// Which batches a sale line was taken from (FEFO can split a line across batches).
+model SaleLineBatch {
+  id            Int      @id @default(autoincrement())
+  saleLineId    Int
+  saleLine      SaleLine @relation(fields: [saleLineId], references: [id])
+  batchId       Int
+  batch         Batch    @relation(fields: [batchId], references: [id])
+  quantityBase  Int
+  returnedBase  Int      @default(0)
+  unitCostPaisa Decimal  @db.Decimal(14, 4)
+}
+
+enum RefundMethod {
+  CASH
+  CARD
+  CUSTOMER_ACCOUNT
+}
+
+model SalesReturn {
+  id           Int               @id @default(autoincrement())
+  returnNo     String            @unique
+  saleId       Int
+  sale         Sale              @relation(fields: [saleId], references: [id])
+  counterId    Int
+  userId       Int
+  totalPaisa   Int
+  refundMethod RefundMethod
+  note         String            @default("")
+  createdAt    DateTime          @default(now())
+  lines        SalesReturnLine[]
+
+  @@index([createdAt])
+}
+
+model SalesReturnLine {
+  id              Int         @id @default(autoincrement())
+  salesReturnId   Int
+  salesReturn     SalesReturn @relation(fields: [salesReturnId], references: [id])
+  saleLineBatchId Int
+  quantityBase    Int
+  amountPaisa     Int
+}
+
+/// A bill put on hold at a counter (FR-POS-07). The cart is kept as JSON because
+/// nothing is reserved until the bill is actually saved.
+model HeldBill {
+  id        Int      @id @default(autoincrement())
+  counterId Int
+  counter   Counter  @relation(fields: [counterId], references: [id])
+  userId    Int
+  label     String
+  cart      Json
+  createdAt DateTime @default(now())
+}
+
+// ───────────────────────────── Audit and backups ─────────────────────────────
+
+model AuditLog {
+  id        Int      @id @default(autoincrement())
+  userId    Int?
+  user      User?    @relation(fields: [userId], references: [id])
+  action    String   // LOGIN, LOGOUT, PRICE_CHANGE, STOCK_ADJUSTMENT, SALE_RETURN, ...
+  entity    String   @default("")
+  entityId  String   @default("")
+  details   Json?
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([action, createdAt])
+}
+
+enum BackupKind {
+  AUTO
+  MANUAL
+  PRE_RESTORE
+}
+
+model BackupRecord {
+  id              Int        @id @default(autoincrement())
+  fileName        String     @unique
+  kind            BackupKind
+  sizeBytes       Int
+  sha256          String
+  cloudUploadedAt DateTime?
+  cloudError      String?
+  createdAt       DateTime   @default(now())
+}
