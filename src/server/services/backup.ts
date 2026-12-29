@@ -34,14 +34,24 @@ function pgBin(name: "pg_dump" | "pg_restore") {
   return dir ? path.join(dir, exe) : exe;
 }
 
-/** pg_dump does not understand Prisma-only URL options like ?schema=public, so strip them. */
+/**
+ * Connection string for pg_dump / pg_restore. Prisma-only options like ?schema=public are removed
+ * (pg_dump rejects them), and the password is passed in the PGPASSWORD environment variable
+ * instead of on the command line, where other programs on the PC could see it.
+ */
 export function pgConnectionString(url = process.env.DATABASE_URL || "") {
   const u = new URL(url);
   const keep = new URLSearchParams();
   const ssl = u.searchParams.get("sslmode");
   if (ssl) keep.set("sslmode", ssl);
   u.search = keep.toString();
+  u.password = "";
   return u.toString();
+}
+
+function pgEnv(url = process.env.DATABASE_URL || "") {
+  const password = decodeURIComponent(new URL(url).password);
+  return password ? { ...process.env, PGPASSWORD: password } : process.env;
 }
 
 function keyFor(salt: Buffer) {
@@ -52,7 +62,7 @@ function keyFor(salt: Buffer) {
 
 function run(cmd: string, args: string[], stdout?: NodeJS.WritableStream, stdin?: NodeJS.ReadableStream): Promise<void> {
   return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, { stdio: [stdin ? "pipe" : "ignore", stdout ? "pipe" : "ignore", "pipe"] });
+    const child = spawn(cmd, args, { stdio: [stdin ? "pipe" : "ignore", stdout ? "pipe" : "ignore", "pipe"], env: pgEnv() });
     let err = "";
     child.stderr?.on("data", (d) => (err += d.toString()));
     if (stdout) child.stdout!.pipe(stdout);
