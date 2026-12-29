@@ -25,7 +25,7 @@ const MAGIC = Buffer.from("PMSBK1");
 const KEEP_AUTO = Number(process.env.BACKUP_KEEP || 30);
 
 export function backupDir() {
-  return process.env.BACKUP_DIR || path.join(process.cwd(), "backups");
+  return process.env.BACKUP_DIR || path.join(/*turbopackIgnore: true*/ process.cwd(), "backups");
 }
 
 function pgBin(name: "pg_dump" | "pg_restore") {

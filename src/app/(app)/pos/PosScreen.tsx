@@ -59,6 +59,7 @@ export default function PosScreen({ counterName, userName, limits, canReturn }: 
   const [selected, setSelected] = useState(-1);
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<PosMedicine[]>([]);
+  const [resultsFor, setResultsFor] = useState("");
   const [highlight, setHighlight] = useState(0);
   const [searching, setSearching] = useState(false);
   const [billDiscountText, setBillDiscountText] = useState("");
@@ -104,6 +105,7 @@ export default function PosScreen({ counterName, userName, limits, canReturn }: 
       if (seq !== searchSeq.current) return [];
       if (!body.ok) throw new Error(body.error);
       setResults(body.results);
+      setResultsFor(q);
       setHighlight(0);
       return body.results as PosMedicine[];
     } catch (e) {
@@ -156,7 +158,8 @@ export default function PosScreen({ counterName, userName, limits, canReturn }: 
     } else if (e.key === "Enter") {
       e.preventDefault();
       // A scanner types fast and presses Enter: search right away instead of waiting.
-      const list = results.length && query.trim() ? results : await runSearch(query);
+      // Only trust the list on screen if it belongs to exactly what is typed now.
+      const list = results.length && resultsFor === query ? results : await runSearch(query);
       if (list.length) addMedicine(list[Math.min(highlight, list.length - 1)]);
       else if (query.trim()) setMessage({ kind: "error", text: `No medicine found for "${query}"` });
     } else if (e.key === "Escape") {
