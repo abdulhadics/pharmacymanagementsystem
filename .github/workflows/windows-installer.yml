@@ -1,0 +1,95 @@
+name: Windows installer
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["installer/**", "src/**", "prisma/**", "package-lock.json", ".github/workflows/windows-installer.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      NEXT_TELEMETRY_DISABLED: "1"
+      DATABASE_URL: postgresql://unused:unused@localhost:5432/unused
+      TEST_PASS: Installer-Test-2026
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx prisma generate
+      - run: npx next build
+      - name: Collect the files
+        run: node installer/build.mjs "$env:PGROOT"
+      - name: Build PharmacySetup.exe
+        run: |
+          Invoke-WebRequest https://aka.ms/vs/17/release/vc_redist.x64.exe -OutFile installer/vc_redist.x64.exe
+          if ((Get-AuthenticodeSignature installer/vc_redist.x64.exe).Status -ne "Valid") { throw "vc_redist is not signed" }
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          & $iscc "/DAppVersion=1.0.${{ github.run_number }}" installer/setup.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed" }
+          Get-Item installer/out/PharmacySetup.exe | ForEach-Object { "{0:N0} MB" -f ($_.Length / 1MB) }
+
+      - name: Test - install like a new customer
+        run: |
+          function Install([string[]]$more) {
+            $p = Start-Process installer/out/PharmacySetup.exe -ArgumentList (@("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/LOG=setup.log") + $more) -Wait -PassThru
+            if ($p.ExitCode -ne 0) { throw "Setup exit code $($p.ExitCode)" }
+          }
+          New-Item -ItemType Directory -Force shots | Out-Null
+          Install @("/ADMINPASS=$env:TEST_PASS")
+          node installer/check.mjs $env:TEST_PASS shots
+          if ($LASTEXITCODE -ne 0) { throw "The installed app failed the check" }
+          if (-not (Test-Path "$env:PUBLIC\Desktop\Pharmacy.lnk")) { throw "No desktop icon" }
+      - name: Test - power cut, then Windows starts it again
+        run: |
+          Stop-ScheduledTask PharmacyPMS
+          Get-Process node, postgres -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "*PharmacyPMS*" } | Stop-Process -Force
+          Start-Sleep 3
+          Start-ScheduledTask PharmacyPMS
+          $up = $false
+          for ($i = 0; $i -lt 90 -and -not $up; $i++) { Start-Sleep 1; try { $up = (Invoke-RestMethod http://127.0.0.1:3000/api/health -TimeoutSec 3).ok } catch { } }
+          if (-not $up) { throw "Did not come back" }
+          node installer/check.mjs $env:TEST_PASS shots
+          if ($LASTEXITCODE -ne 0) { throw "Failed after the restart" }
+      - name: Test - update over the old version, then uninstall
+        run: |
+          $p = Start-Process installer/out/PharmacySetup.exe -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Update exit code $($p.ExitCode)" }
+          node installer/check.mjs $env:TEST_PASS shots
+          if ($LASTEXITCODE -ne 0) { throw "Failed after the update" }
+          Start-Process "$env:ProgramFiles\PharmacyPMS\unins000.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES" -Wait
+          Start-Sleep 5
+          if (Get-ScheduledTask PharmacyPMS -ErrorAction SilentlyContinue) { throw "Uninstall left the background task" }
+          if (-not (Test-Path "$env:ProgramData\PharmacyPMS\db\PG_VERSION")) { throw "Uninstall deleted the data" }
+
+      - name: Offer the setup file for download
+        uses: actions/upload-artifact@v4
+        with:
+          name: PharmacySetup
+          path: installer/out/PharmacySetup.exe
+          compression-level: 0
+      - name: Collect logs
+        if: always()
+        run: |
+          New-Item -ItemType Directory -Force logs | Out-Null
+          Copy-Item "$env:ProgramData\PharmacyPMS\logs\*", "$env:ProgramData\PharmacyPMS\install.log", setup.log, shots -Destination logs -Recurse -ErrorAction SilentlyContinue
+          Get-Content logs\install.log, logs\pms.log -Tail 60 -ErrorAction SilentlyContinue
+          exit 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-logs
+          path: logs
+          if-no-files-found: ignore

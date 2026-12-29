@@ -10,3 +10,6 @@ backups/
 test-results/
 playwright-report/
 coverage/
+installer/stage/
+installer/out/
+installer/vc_redist.x64.exe
