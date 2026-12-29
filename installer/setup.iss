@@ -118,7 +118,7 @@ begin
     if Pos(Lowercase(S[I]), 'abcdefghijklmnopqrstuvwxyz0123456789-._') = 0 then Result := False;
 end;
 
-function CheckPassword: String;
+function PasswordProblem: String;
 begin
   Result := '';
   if Length(PassPage.Values[0]) < 8 then Result := 'The password needs at least 8 characters.'
@@ -130,7 +130,7 @@ var
   Problem: String;
 begin
   Problem := '';
-  if CurPageID = PassPage.ID then Problem := CheckPassword;
+  if CurPageID = PassPage.ID then Problem := PasswordProblem;
   if (CurPageID = HostPage.ID) and not ValidHost(Trim(HostPage.Values[0])) then
     Problem := 'Type only the computer name or its IP address, for example SHOP-PC.';
   Result := Problem = '';
@@ -148,7 +148,7 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
-  if IsMain and (not HasData) then Result := CheckPassword;
+  if IsMain and (not HasData) then Result := PasswordProblem;
   if (Result = '') and ServiceExists then Service('stop');
 end;
 
